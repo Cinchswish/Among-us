@@ -35,6 +35,11 @@ export interface Player {
   targetX?: number;
   targetY?: number;
   killCooldown: number;
+  taskTimer?: number;
+  memory?: {
+    seenPlayers: { [playerId: string]: { x: number, y: number, time: number } };
+    seenBodies: { [bodyId: string]: boolean };
+  };
 }
 
 export interface Task {
@@ -46,9 +51,17 @@ export interface Task {
   completed: boolean;
 }
 
+export interface Vent {
+  id: string;
+  x: number;
+  y: number;
+  connections: string[];
+}
+
 export interface MapData {
   walls: Rect[];
   rooms: { name: string; rect: Rect }[];
   tasks: Task[];
   spawnPoint: Point;
+  vents: Vent[];
 }

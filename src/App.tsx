@@ -32,6 +32,10 @@ export default function App() {
   const [votedOut, setVotedOut] = useState<Player | null>(null);
   const [meetingTimer, setMeetingTimer] = useState(0);
   const [discussion, setDiscussion] = useState<{ sender: string; text: string; color: string }[]>([]);
+  const [killStun, setKillStun] = useState(0);
+  const [selectedVote, setSelectedVote] = useState<string | null>(null);
+  const [isVoteConfirmed, setIsVoteConfirmed] = useState(false);
+  const [playerInput, setPlayerInput] = useState('');
 
   const stageRef = useRef<any>(null);
   const requestRef = useRef<number>(null);
@@ -62,11 +66,32 @@ export default function App() {
         y: spawn.y,
         isDead: false,
         killCooldown: 0,
+        taskTimer: 0,
+        memory: {
+          seenPlayers: {},
+          seenBodies: {},
+        },
       });
     }
 
+    // Randomly pick 10 tasks and ensure they are not inside walls
+    const shuffledTasks = [...SKELD_MAP.tasks].sort(() => 0.5 - Math.random());
+    const selectedTasks = shuffledTasks.slice(0, 10).map(task => {
+      let tx = task.x;
+      let ty = task.y;
+      
+      // Robust check: if inside wall, find nearest empty space
+      let attempts = 0;
+      while (checkCollision(tx, ty) && attempts < 30) {
+        tx += (Math.random() - 0.5) * 80;
+        ty += (Math.random() - 0.5) * 80;
+        attempts++;
+      }
+      return { ...task, x: tx, y: ty, completed: false };
+    });
+
     setPlayers(initialPlayers);
-    setTasks(SKELD_MAP.tasks.map(t => ({ ...t, completed: false })));
+    setTasks(selectedTasks);
     setPlayerRole(initialPlayers[0].role);
     setGameStatus(GameStatus.Playing);
     setKillCooldown(0);
@@ -74,6 +99,9 @@ export default function App() {
     setVotes({});
     setVotedOut(null);
     setDiscussion([]);
+    setKillStun(0);
+    setSelectedVote(null);
+    setIsVoteConfirmed(false);
   }, []);
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -133,10 +161,32 @@ export default function App() {
     return true;
   };
 
+  // Victory Condition Effect
+  useEffect(() => {
+    if (gameStatus !== GameStatus.Playing) return;
+
+    const aliveCrew = players.filter(p => p.role === Role.Crewmate && !p.isDead).length;
+    const aliveImpostors = players.filter(p => p.role === Role.Impostor && !p.isDead).length;
+    const allTasksDone = tasks.length > 0 && tasks.every(t => t.completed);
+
+    if (aliveImpostors === 0 || allTasksDone) {
+      setTimeout(() => {
+        setWinner('船员 (Crewmates)');
+        setGameStatus(GameStatus.GameOver);
+      }, 1000); // Small delay for better feel
+    } else if (aliveImpostors >= aliveCrew) {
+      setTimeout(() => {
+        setWinner('伪装者 (Impostors)');
+        setGameStatus(GameStatus.GameOver);
+      }, 1000);
+    }
+  }, [players, tasks, gameStatus]);
+
   const updateGame = useCallback(() => {
     if (gameStatus !== GameStatus.Playing) return;
 
     let bodyFoundByBot = false;
+    let botCompletedTask = false;
 
     setPlayers(prevPlayers => {
       const newPlayers = [...prevPlayers];
@@ -151,7 +201,7 @@ export default function App() {
         if (keysPressed.current['d'] || keysPressed.current['arrowright']) dx += PLAYER_SPEED;
         player.x += dx;
         player.y += dy;
-      } else {
+      } else if (killStun <= 0) {
         let dx = 0, dy = 0;
         if (keysPressed.current['w'] || keysPressed.current['arrowup']) dy -= PLAYER_SPEED;
         if (keysPressed.current['s'] || keysPressed.current['arrowdown']) dy += PLAYER_SPEED;
@@ -167,13 +217,22 @@ export default function App() {
         const bot = newPlayers[i];
         if (bot.isDead) continue;
 
-        // Bot LOS check for bodies
+        // Bot LOS check for bodies (Crewmates report, Impostors might self-report)
         for (let j = 0; j < newPlayers.length; j++) {
           const target = newPlayers[j];
           if (target.isDead) {
             const d = Math.sqrt((bot.x - target.x) ** 2 + (bot.y - target.y) ** 2);
             if (d < REPORT_DISTANCE && hasLOS(bot, target)) {
+              // Bots report bodies they see
               bodyFoundByBot = true;
+              if (bot.memory) bot.memory.seenBodies[target.id] = true;
+            }
+          } else if (target.id !== bot.id) {
+            // Memory: track seen players
+            if (hasLOS(bot, target)) {
+              if (bot.memory) {
+                bot.memory.seenPlayers[target.id] = { x: target.x, y: target.y, time: Date.now() };
+              }
             }
           }
         }
@@ -182,6 +241,18 @@ export default function App() {
           bot.killCooldown = Math.max(0, (bot.killCooldown || 0) - 16);
           let nearestCrew: Player | null = null;
           let minDist = Infinity;
+          let witnesses = 0;
+
+          // Check for witnesses before killing
+          for (let j = 0; j < newPlayers.length; j++) {
+            const other = newPlayers[j];
+            if (other.id === bot.id || other.isDead) continue;
+            const d = Math.sqrt((bot.x - other.x) ** 2 + (bot.y - other.y) ** 2);
+            if (d < VISION_RADIUS && hasLOS(other, bot)) {
+              witnesses++;
+            }
+          }
+
           for (let j = 0; j < newPlayers.length; j++) {
             if (i === j) continue;
             const target = newPlayers[j];
@@ -198,35 +269,92 @@ export default function App() {
             const angle = Math.atan2(nearestCrew.y - bot.y, nearestCrew.x - bot.x);
             const dx = Math.cos(angle) * BOT_SPEED;
             const dy = Math.sin(angle) * BOT_SPEED;
-            if (!checkCollision(bot.x + dx, bot.y)) bot.x += dx;
-            if (!checkCollision(bot.x, bot.y + dy)) bot.y += dy;
+            
+            // Smarter movement: only approach if not being watched or if close enough to kill
+            if (witnesses === 0 || minDist < KILL_DISTANCE) {
+              if (!checkCollision(bot.x + dx, bot.y)) bot.x += dx;
+              if (!checkCollision(bot.x, bot.y + dy)) bot.y += dy;
+            } else {
+              // Fake doing tasks if being watched
+              if (!bot.targetX) {
+                const randomTask = tasks[Math.floor(Math.random() * tasks.length)];
+                bot.targetX = randomTask.x;
+                bot.targetY = randomTask.y;
+              }
+            }
 
-            if (minDist < KILL_DISTANCE && bot.killCooldown <= 0) {
+            if (minDist < KILL_DISTANCE && bot.killCooldown <= 0 && witnesses === 0) {
               nearestCrew.isDead = true;
               bot.x = nearestCrew.x;
               bot.y = nearestCrew.y;
               bot.killCooldown = KILL_COOLDOWN_TIME;
+              bot.taskTimer = 1000; // Bot stun after kill
+              
+              // Occasionally vent after kill
+              if (Math.random() > 0.5) {
+                const nearestVent = SKELD_MAP.vents.find(v => Math.sqrt((bot.x - v.x) ** 2 + (bot.y - v.y) ** 2) < 100);
+                if (nearestVent) {
+                  const nextVentId = nearestVent.connections[Math.floor(Math.random() * nearestVent.connections.length)];
+                  const nextVent = SKELD_MAP.vents.find(v => v.id === nextVentId);
+                  if (nextVent) {
+                    bot.x = nextVent.x;
+                    bot.y = nextVent.y;
+                  }
+                }
+              }
             }
           }
         } else {
-          // Improved Bot movement: ensure they always have a target
-          if (!bot.targetX || !bot.targetY || (Math.abs(bot.x - bot.targetX) < 10 && Math.abs(bot.y - bot.targetY) < 10)) {
-            const randomTask = SKELD_MAP.tasks[Math.floor(Math.random() * SKELD_MAP.tasks.length)];
-            bot.targetX = randomTask.x + (Math.random() - 0.5) * 50;
-            bot.targetY = randomTask.y + (Math.random() - 0.5) * 50;
+          // Bot task logic
+          if (bot.taskTimer && bot.taskTimer > 0) {
+            bot.taskTimer -= 16;
+            if (bot.taskTimer <= 0) {
+              // Bot "completes" a task (shared progress)
+              botCompletedTask = true;
+              bot.targetX = undefined;
+              bot.targetY = undefined;
+              bot.taskTimer = 0;
+            }
+            continue; // Stay still while doing task or stunned
           }
 
-          const angle = Math.atan2(bot.targetY - bot.y, bot.targetX - bot.x);
-          const dx = Math.cos(angle) * BOT_SPEED;
-          const dy = Math.sin(angle) * BOT_SPEED;
-          
-          // If stuck, pick a new random target
-          if (checkCollision(bot.x + dx, bot.y + dy)) {
-            bot.targetX = Math.random() * MAP_WIDTH;
-            bot.targetY = Math.random() * MAP_HEIGHT;
+          if (!bot.targetX || !bot.targetY || (Math.abs(bot.x - bot.targetX) < 10 && Math.abs(bot.y - bot.targetY) < 10)) {
+            const incompleteTasks = tasks.filter(t => !t.completed);
+            if (incompleteTasks.length > 0) {
+              const randomTask = incompleteTasks[Math.floor(Math.random() * incompleteTasks.length)];
+              bot.targetX = randomTask.x + (Math.random() - 0.5) * 20;
+              bot.targetY = randomTask.y + (Math.random() - 0.5) * 20;
+            } else {
+              bot.targetX = Math.random() * MAP_WIDTH;
+              bot.targetY = Math.random() * MAP_HEIGHT;
+            }
+          }
+
+          const distToTarget = Math.sqrt((bot.x - bot.targetX) ** 2 + (bot.y - bot.targetY) ** 2);
+          if (distToTarget < 20) {
+            if (!bot.taskTimer) {
+              bot.taskTimer = 3000 + Math.random() * 3000; // 3-6 seconds to "do" task
+            }
+            bot.taskTimer -= 16;
+            if (bot.taskTimer <= 0) {
+              // Bot "completes" a task (shared progress)
+              botCompletedTask = true;
+              bot.targetX = undefined;
+              bot.targetY = undefined;
+              bot.taskTimer = 0;
+            }
           } else {
-            bot.x += dx;
-            bot.y += dy;
+            const angle = Math.atan2(bot.targetY - bot.y, bot.targetX - bot.x);
+            const dx = Math.cos(angle) * BOT_SPEED;
+            const dy = Math.sin(angle) * BOT_SPEED;
+            
+            if (checkCollision(bot.x + dx, bot.y + dy)) {
+              bot.targetX = Math.random() * MAP_WIDTH;
+              bot.targetY = Math.random() * MAP_HEIGHT;
+            } else {
+              bot.x += dx;
+              bot.y += dy;
+            }
           }
         }
       }
@@ -234,25 +362,29 @@ export default function App() {
       const aliveCrew = newPlayers.filter(p => p.role === Role.Crewmate && !p.isDead).length;
       const aliveImpostors = newPlayers.filter(p => p.role === Role.Impostor && !p.isDead).length;
 
-      if (aliveImpostors === 0) {
-        setWinner('船员 (Crewmates)');
-        setGameStatus(GameStatus.GameOver);
-      } else if (aliveImpostors >= aliveCrew) {
-        setWinner('伪装者 (Impostors)');
-        setGameStatus(GameStatus.GameOver);
-      }
-
       setViewPos({ x: player.x, y: player.y });
       return newPlayers;
     });
+
+    if (botCompletedTask) {
+      setTasks(prev => {
+        const available = prev.filter(t => !t.completed);
+        if (available.length > 0) {
+          const target = available[0];
+          return prev.map(t => t.id === target.id ? { ...t, completed: true } : t);
+        }
+        return prev;
+      });
+    }
 
     if (bodyFoundByBot) {
       startMeeting();
     }
 
     setKillCooldown(prev => Math.max(0, prev - 16));
+    setKillStun(prev => Math.max(0, prev - 16));
     requestRef.current = requestAnimationFrame(updateGame);
-  }, [gameStatus]);
+  }, [gameStatus, tasks, killStun]);
 
   useEffect(() => {
     requestRef.current = requestAnimationFrame(updateGame);
@@ -262,8 +394,9 @@ export default function App() {
   }, [updateGame]);
 
   const handleKill = () => {
-    if (playerRole !== Role.Impostor || killCooldown > 0 || players[0].isDead) return;
+    if (playerRole !== Role.Impostor || killCooldown > 0 || players[0].isDead || killStun > 0) return;
 
+    let didKill = false;
     setPlayers(prev => {
       const newPlayers = [...prev];
       const player = newPlayers[0];
@@ -285,10 +418,15 @@ export default function App() {
         newPlayers[targetIndex].isDead = true;
         player.x = newPlayers[targetIndex].x;
         player.y = newPlayers[targetIndex].y;
-        setKillCooldown(KILL_COOLDOWN_TIME);
+        didKill = true;
       }
       return newPlayers;
     });
+
+    if (didKill) {
+      setKillCooldown(KILL_COOLDOWN_TIME);
+      setKillStun(800);
+    }
   };
 
   const handleTask = () => {
@@ -297,24 +435,49 @@ export default function App() {
     setTasks(prev => {
       const newTasks = [...prev];
       const player = players[0];
+      let taskCompleted = false;
       for (const task of newTasks) {
         if (!task.completed) {
           const d = Math.sqrt((player.x - task.x) ** 2 + (player.y - task.y) ** 2);
-          if (d < TASK_DISTANCE) {
+          // Increased interaction distance slightly to avoid wall issues
+          if (d < TASK_DISTANCE + 10) {
             task.completed = true;
+            taskCompleted = true;
             break;
           }
         }
       }
 
-      if (newTasks.every(t => t.completed)) {
-        setWinner('船员 (Crewmates)');
-        setGameStatus(GameStatus.GameOver);
+      if (taskCompleted) {
+        const allDone = newTasks.every(t => t.completed);
+        if (allDone) {
+          setWinner('船员 (Crewmates)');
+          setGameStatus(GameStatus.GameOver);
+        }
       }
       return newTasks;
     });
   };
 
+  const handleVent = () => {
+    if (playerRole !== Role.Impostor || players[0].isDead) return;
+
+    const player = players[0];
+    const nearestVent = SKELD_MAP.vents.find(v => Math.sqrt((player.x - v.x) ** 2 + (player.y - v.y) ** 2) < 50);
+
+    if (nearestVent) {
+      const nextVentId = nearestVent.connections[Math.floor(Math.random() * nearestVent.connections.length)];
+      const nextVent = SKELD_MAP.vents.find(v => v.id === nextVentId);
+      if (nextVent) {
+        setPlayers(prev => {
+          const newPlayers = [...prev];
+          newPlayers[0].x = nextVent.x;
+          newPlayers[0].y = nextVent.y;
+          return newPlayers;
+        });
+      }
+    }
+  };
   const handleReport = () => {
     const player = players[0];
     let bodyToReport = false;
@@ -337,9 +500,11 @@ export default function App() {
 
   const startMeeting = () => {
     setGameStatus(GameStatus.Meeting);
-    setMeetingTimer(20);
+    setMeetingTimer(25);
     setVotes({});
     setVotedOut(null);
+    setSelectedVote(null);
+    setIsVoteConfirmed(false);
     setDiscussion([{ sender: '系统', text: '发现尸体！开始紧急会议。', color: '#f97316' }]);
     
     // Teleport everyone to cafeteria for meeting
@@ -347,12 +512,26 @@ export default function App() {
       ...p,
       x: SKELD_MAP.spawnPoint.x + (Math.random() - 0.5) * 300,
       y: SKELD_MAP.spawnPoint.y + (Math.random() - 0.5) * 300,
+      taskTimer: 0,
     })));
   };
 
   const handleVote = (targetId: string) => {
-    if (votes['p0']) return;
-    setVotes(prev => ({ ...prev, p0: targetId }));
+    if (isVoteConfirmed) return;
+    setSelectedVote(targetId);
+  };
+
+  const confirmVote = () => {
+    if (!selectedVote || isVoteConfirmed) return;
+    setVotes(prev => ({ ...prev, p0: selectedVote }));
+    setIsVoteConfirmed(true);
+  };
+
+  const handleSendMessage = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!playerInput.trim()) return;
+    setDiscussion(prev => [...prev, { sender: '你', text: playerInput, color: '#fff' }]);
+    setPlayerInput('');
   };
 
   useEffect(() => {
@@ -365,22 +544,45 @@ export default function App() {
           const aliveBots = players.filter(p => p.isBot && !p.isDead);
           if (aliveBots.length > 0) {
             const bot = aliveBots[Math.floor(Math.random() * aliveBots.length)];
-            const alivePlayers = players.filter(p => !p.isDead);
-            const target = alivePlayers[Math.floor(Math.random() * alivePlayers.length)];
+            const alivePlayers = players.filter(p => !p.isDead && p.id !== bot.id); // Don't suspect self
             
-            const messages = [
-              `我觉得 ${target.name} 很可疑。`,
-              `${target.name} 刚才在哪里？`,
-              `我看到 ${target.name} 鬼鬼祟祟的。`,
-              `不是我，我刚才在做任务。`,
-              `大家投 ${target.name} 试试？`
-            ];
-            
-            setDiscussion(prev => [...prev, {
-              sender: bot.name,
-              text: messages[Math.floor(Math.random() * messages.length)],
-              color: bot.color
-            }]);
+            if (alivePlayers.length > 0) {
+              let target = alivePlayers[Math.floor(Math.random() * alivePlayers.length)];
+              let message = '';
+
+              // Smarter discussion: use memory
+              if (bot.memory && Object.keys(bot.memory.seenPlayers).length > 0) {
+                const seenIds = Object.keys(bot.memory.seenPlayers);
+                const randomSeenId = seenIds[Math.floor(Math.random() * seenIds.length)];
+                const seenTarget = players.find(p => p.id === randomSeenId);
+                
+                if (seenTarget && !seenTarget.isDead) {
+                  const messages = [
+                    `我刚才在附近看到过 ${seenTarget.name}。`,
+                    `${seenTarget.name} 刚才在做任务吗？`,
+                    `我看到 ${seenTarget.name} 往那边走了。`,
+                  ];
+                  message = messages[Math.floor(Math.random() * messages.length)];
+                }
+              }
+
+              if (!message) {
+                const messages = [
+                  `我觉得 ${target.name} 很可疑。`,
+                  `${target.name} 刚才在哪里？`,
+                  `我看到 ${target.name} 鬼鬼祟祟的。`,
+                  `不是我，我刚才在做任务。`,
+                  `大家投 ${target.name} 试试？`
+                ];
+                message = messages[Math.floor(Math.random() * messages.length)];
+              }
+              
+              setDiscussion(prev => [...prev, {
+                sender: bot.name,
+                text: message,
+                color: bot.color
+              }]);
+            }
           }
         }
       }, 1000);
@@ -390,9 +592,11 @@ export default function App() {
       const finalVotes = { ...votes };
       players.forEach(p => {
         if (p.isBot && !p.isDead && !finalVotes[p.id]) {
-          const alivePlayers = players.filter(ap => !ap.isDead);
-          const randomTarget = alivePlayers[Math.floor(Math.random() * alivePlayers.length)];
-          finalVotes[p.id] = randomTarget.id;
+          const alivePlayers = players.filter(ap => !ap.isDead && ap.id !== p.id); // Don't vote for self
+          if (alivePlayers.length > 0) {
+            const randomTarget = alivePlayers[Math.floor(Math.random() * alivePlayers.length)];
+            finalVotes[p.id] = randomTarget.id;
+          }
         }
       });
 
@@ -454,6 +658,17 @@ export default function App() {
             {/* Tasks */}
             {tasks.map((task, i) => (
               <Circle key={i} x={task.x} y={task.y} radius={12} fill={task.completed ? '#4ade80' : '#facc15'} opacity={0.9} stroke="black" strokeWidth={2} />
+            ))}
+
+            {/* Vents */}
+            {SKELD_MAP.vents.map((vent, i) => (
+              <Group key={i} x={vent.x} y={vent.y}>
+                <Circle radius={20} fill="#333" stroke="#1a1a1a" strokeWidth={4} />
+                <Rect x={-12} y={-12} width={24} height={24} fill="#222" stroke="#444" strokeWidth={2} cornerRadius={4} />
+                <Rect x={-8} y={-4} width={16} height={2} fill="#444" />
+                <Rect x={-8} y={0} width={16} height={2} fill="#444" />
+                <Rect x={-8} y={4} width={16} height={2} fill="#444" />
+              </Group>
             ))}
 
             {/* Players */}
@@ -536,18 +751,19 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div className="flex gap-6 w-full max-w-6xl h-[60vh]">
+              <div className="flex gap-6 w-full max-w-6xl h-[65vh]">
                 {/* Voting Area */}
-                <div className="flex-1 bg-white/5 rounded-3xl p-6 border border-white/10 overflow-y-auto">
+                <div className="flex-1 bg-white/5 rounded-3xl p-6 border border-white/10 flex flex-col">
                   <p className="text-xl mb-6 font-mono text-center">投票剩余时间: {meetingTimer}s</p>
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className="grid grid-cols-2 gap-4 overflow-y-auto flex-1 pr-2">
                     {players.map(p => (
                       <button
                         key={p.id}
-                        disabled={p.isDead || !!votes['p0']}
+                        disabled={p.isDead || isVoteConfirmed}
                         onClick={() => handleVote(p.id)}
                         className={`relative p-4 rounded-xl border-2 transition-all flex items-center gap-4 ${
                           p.isDead ? 'opacity-30 grayscale border-transparent' : 
+                          selectedVote === p.id ? 'border-orange-500 bg-orange-500/10' : 
                           votes['p0'] === p.id ? 'border-emerald-500 bg-emerald-500/10' : 'border-white/10 hover:border-white/30 bg-white/5'
                         }`}
                       >
@@ -557,15 +773,23 @@ export default function App() {
                       </button>
                     ))}
                   </div>
+                  {selectedVote && !isVoteConfirmed && (
+                    <button 
+                      onClick={confirmVote}
+                      className="mt-4 w-full py-3 bg-orange-600 hover:bg-orange-500 text-white font-black uppercase rounded-xl transition-all"
+                    >
+                      确认投票 (Confirm Vote)
+                    </button>
+                  )}
                 </div>
 
                 {/* Discussion Area */}
-                <div className="w-80 bg-white/5 rounded-3xl p-6 border border-white/10 flex flex-col">
+                <div className="w-96 bg-white/5 rounded-3xl p-6 border border-white/10 flex flex-col">
                   <div className="flex items-center gap-2 mb-4 text-neutral-400">
                     <MessageSquare size={18} />
                     <span className="text-sm font-bold uppercase">讨论记录</span>
                   </div>
-                  <div className="flex-1 overflow-y-auto space-y-3 pr-2">
+                  <div className="flex-1 overflow-y-auto space-y-3 pr-2 mb-4">
                     {discussion.map((msg, i) => (
                       <div key={i} className="text-sm">
                         <span className="font-bold" style={{ color: msg.color }}>{msg.sender}: </span>
@@ -573,6 +797,16 @@ export default function App() {
                       </div>
                     ))}
                   </div>
+                  <form onSubmit={handleSendMessage} className="flex gap-2">
+                    <input 
+                      type="text" 
+                      value={playerInput}
+                      onChange={(e) => setPlayerInput(e.target.value)}
+                      placeholder="输入消息..."
+                      className="flex-1 bg-white/10 border border-white/20 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-orange-500"
+                    />
+                    <button type="submit" className="bg-orange-600 p-2 rounded-lg hover:bg-orange-500"><Play size={16} /></button>
+                  </form>
                 </div>
               </div>
             )}
@@ -601,10 +835,15 @@ export default function App() {
               <button onClick={() => setShowMap(!showMap)} className="w-16 h-16 bg-blue-600 rounded-full flex items-center justify-center shadow-lg hover:bg-blue-500 transition-all active:scale-95"><MapIcon size={28} /></button>
               <button onClick={handleReport} className="w-16 h-16 bg-orange-600 rounded-full flex items-center justify-center shadow-lg hover:bg-orange-500 transition-all active:scale-95"><Megaphone size={28} /></button>
               {playerRole === Role.Impostor ? (
-                <button onClick={handleKill} disabled={killCooldown > 0 || players[0].isDead} className={`w-24 h-24 rounded-full flex flex-col items-center justify-center shadow-2xl transition-all active:scale-90 ${killCooldown > 0 || players[0].isDead ? 'bg-neutral-800 opacity-50' : 'bg-red-600 hover:bg-red-500'}`}>
-                  <Skull size={32} /><span className="text-[10px] font-bold mt-1 uppercase">击杀 (Kill)</span>
-                  {killCooldown > 0 && <span className="text-xs font-bold">{(killCooldown / 1000).toFixed(1)}s</span>}
-                </button>
+                <div className="flex gap-4">
+                  <button onClick={handleVent} className="w-16 h-16 bg-neutral-700 rounded-full flex items-center justify-center shadow-lg hover:bg-neutral-600 transition-all active:scale-95">
+                    <MapIcon size={28} className="text-emerald-400" />
+                  </button>
+                  <button onClick={handleKill} disabled={killCooldown > 0 || players[0].isDead} className={`w-24 h-24 rounded-full flex flex-col items-center justify-center shadow-2xl transition-all active:scale-90 ${killCooldown > 0 || players[0].isDead ? 'bg-neutral-800 opacity-50' : 'bg-red-600 hover:bg-red-500'}`}>
+                    <Skull size={32} /><span className="text-[10px] font-bold mt-1 uppercase">击杀 (Kill)</span>
+                    {killCooldown > 0 && <span className="text-xs font-bold">{(killCooldown / 1000).toFixed(1)}s</span>}
+                  </button>
+                </div>
               ) : (
                 <button onClick={handleTask} disabled={players[0].isDead} className={`w-24 h-24 rounded-full flex flex-col items-center justify-center shadow-2xl transition-all active:scale-90 ${players[0].isDead ? 'bg-neutral-800 opacity-50' : 'bg-emerald-600 hover:bg-emerald-500'}`}>
                   <CheckCircle2 size={32} /><span className="text-[10px] font-bold mt-1 uppercase">使用 (Use)</span>
