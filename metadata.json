@@ -1,0 +1,5 @@
+{
+  "name": "Among Us Clone",
+  "description": "A single-player Among Us style game with 1 player vs 9 AI bots on a classic map.",
+  "requestFramePermissions": []
+}
